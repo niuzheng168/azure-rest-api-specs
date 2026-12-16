@@ -56,6 +56,24 @@ interface VoiceAgentWebSocket {
    *    above, which concerns the agent itself rather than its WebRTC capability.
    * 3. WebRTC compatibility (only when `transport=webrtc`): WebRTC does not support bring-your-own-model (BYOM)
    *    or hosted-agent voice agents; those requests fail with `400 Bad Request`.
+   *
+   * A request with `call_id` re-attaches this WebSocket to a live WebRTC call instead of opening a new session.
+   * Re-attach is in preview and requires the `VoiceAgents=V1Preview` opt-in; without it, the request fails with
+   * `403 Forbidden` and `error.code = preview_feature_required`. It cannot carry session settings (`store`,
+   * `structured_inputs`, or `agent_version_override`), and `transport`, if present, must be `webrtc`. Its
+   * failures happen before the upgrade and use the shared Foundry `ApiErrorResponse` shape:
+   *
+   * - `400 Bad Request` with `error.code = invalid_request`: a malformed `call_id`, a parameter that cannot be
+   *   combined with it, a `transport` that does not match the call, or re-attach is not enabled. Terminal.
+   * - `404 Not Found` with `error.code = call_not_found`: no live call with this `call_id` is available to the
+   *   caller. Only the identity that created the call, on the same agent route, can attach. Terminal.
+   * - `410 Gone` with `error.code = call_ended`: the call has ended. Terminal.
+   * - `503 Service Unavailable` with `error.code = call_owner_unavailable`: the call is temporarily unreachable.
+   *   Retry with backoff within the call's re-attach grace window.
+   *
+   * After the upgrade, the first event is `rtc.call.attached`, followed by a replay. A newer attach to the same
+   * call closes this WebSocket with status `4001`; a socket that falls too far behind is closed with status
+   * `1013` and the call stays live for a re-attach.
    */
   #suppress "@azure-tools/typespec-azure-core/no-response-body" "A successful WebSocket 101 protocol switch has no HTTP entity body; messages begin as WebSocket frames after the upgrade."
   @summary("Connect to a voice agent")
@@ -102,6 +120,16 @@ interface VoiceAgentWebSocket {
 
       /** Selects a specific version of the voice agent for this session. */
       @query agent_version_override?: string;
+
+      /**
+       * Re-attaches this WebSocket to a live WebRTC call instead of opening a new session. Use the `call_id` from
+       * the call's `rtc.call.sdp.created` event, within its `reattach_grace_seconds` window. The call keeps its
+       * agent, version, and session settings, and media continues without a new SDP exchange. Re-attach is in
+       * preview and requires `VoiceAgents=V1Preview`.
+       */
+      @extension("x-ms-foundry-meta", VoiceAgentRequiredPreview)
+      @query
+      call_id?: string;
 
       /** The requested WebSocket subprotocol. Omit this header or request exactly `realtime`. */
       @header("Sec-WebSocket-Protocol")

@@ -16,6 +16,7 @@ namespace Azure.AI.ProjectsInternal {
   union VoiceAgentClientEventTypeExtension {
     session_avatar_connect: "session.avatar.connect",
     rtc_call_sdp_create: "rtc.call.sdp.create",
+    session_close: "session.close",
   }
 
   @extension("x-ms-foundry-meta", VoiceAgentConditionalPreview)
@@ -29,6 +30,7 @@ namespace Azure.AI.ProjectsInternal {
     session_avatar_switch_to_idle: "session.avatar.switch_to_idle",
     rtc_call_sdp_created: "rtc.call.sdp.created",
     rtc_call_error: "rtc.call.error",
+    rtc_call_attached: "rtc.call.attached",
     response_audio_timestamp_delta: "response.audio_timestamp.delta",
     response_audio_timestamp_done: "response.audio_timestamp.done",
     response_animation_blendshapes_delta: "response.animation_blendshapes.delta",
@@ -155,6 +157,7 @@ namespace Azure.AI.Projects {
     session_update: VoiceAgentClientEventSessionUpdate,
     session_avatar_connect: VoiceAgentClientEventSessionAvatarConnect,
     rtc_call_sdp_create: VoiceAgentClientEventRtcCallSdpCreate,
+    session_close: VoiceAgentClientEventSessionClose,
   }
 
   #suppress "@azure-tools/typespec-autorest/union-unsupported" "Server transport messages are selected by their `type` property."
@@ -228,6 +231,7 @@ namespace Azure.AI.Projects {
     session_avatar_connecting: VoiceAgentServerEventSessionAvatarConnecting,
     rtc_call_sdp_created: VoiceAgentServerEventRtcCallSdpCreated,
     rtc_call_error: VoiceAgentServerEventRtcCallError,
+    rtc_call_attached: VoiceAgentServerEventRtcCallAttached,
     session_avatar_switch_to_speaking: VoiceAgentServerEventSessionAvatarSwitchToSpeaking,
     session_avatar_switch_to_idle: VoiceAgentServerEventSessionAvatarSwitchToIdle,
     response_audio_timestamp_delta: VoiceAgentServerEventResponseAudioTimestampDelta,
@@ -935,6 +939,24 @@ namespace Azure.AI.Projects {
 
     @doc("The server's SDP answer for the WebRTC connection.")
     sdp_answer: string;
+
+    @doc("""
+      The handle for re-attaching a new signaling WebSocket to this call by sending it as the `call_id` query
+      parameter of `connectVoiceAgent`. Present only when the call can be re-attached. This is a Foundry call
+      identifier, distinct from `rtc_call_id` and from the per-tool-call `call_id` of function-call events.
+      Re-attach is in preview.
+      """)
+    @extension("x-ms-foundry-meta", VoiceAgentRequiredPreview)
+    call_id?: string;
+
+    @doc("""
+      How long, in seconds, the call stays live after its signaling WebSocket closes or drops, waiting for a
+      re-attach by `call_id`. The window restarts at every detach. `0` means the call cannot be re-attached, and
+      any end of the signaling WebSocket ends it. When this value is above `0`, closing the socket does not end
+      the call; send `session.close` to hang up. Re-attach is in preview.
+      """)
+    @extension("x-ms-foundry-meta", VoiceAgentRequiredPreview)
+    reattach_grace_seconds?: int32;
   }
 
   @doc("The error categories reported for WebRTC signaling failures.")
@@ -954,7 +976,7 @@ namespace Azure.AI.Projects {
     @doc("The error category, following the VoiceLive wire contract: `invalid_request_error` for a client-side signaling fault (for example, a malformed SDP offer) or `server_error` for a service-side failure. Additional categories may be added over time.")
     type: VoiceAgentRtcCallErrorType;
 
-    @doc("A machine-readable error code, when available.")
+    @doc("A machine-readable error code, when available. For example, `call_already_established` when a re-attached signaling WebSocket sends `rtc.call.sdp.create` for a call whose media is already negotiated.")
     code?: string;
 
     @doc("A human-readable error message.")
@@ -978,6 +1000,80 @@ namespace Azure.AI.Projects {
 
     @doc("The error detail.")
     error: VoiceAgentRtcCallErrorDetails;
+  }
+
+  @doc("""
+    The `session.close` client event: ends a WebRTC call. Send it on the signaling WebSocket. The service ends
+    the call and then closes the WebSocket with status `1000`; the client then closes its peer connection. On a
+    call that can be re-attached, this is the only way to hang up, because closing the signaling WebSocket only
+    detaches the call.
+    """)
+  @usage(VoiceAgentClientEventUsage)
+  model VoiceAgentClientEventSessionClose extends OpenAI.RealtimeClientEvent {
+    @doc("The event type. Always `session.close`.")
+    type: VoiceAgentClientEventTypeExtension.session_close;
+
+    @doc("An optional client-generated event identifier.")
+    event_id?: string;
+  }
+
+  @doc("A client tool call that is still waiting for its output when a signaling WebSocket re-attaches.")
+  @usage(VoiceAgentServerEventUsage)
+  @extension("x-ms-foundry-meta", VoiceAgentRequiredPreview)
+  model VoiceAgentRtcCallPendingToolCall {
+    @doc("The identifier of the function call. Answer it with a `function_call_output` item for this `call_id`.")
+    call_id: string;
+
+    @doc("The identifier of the conversation item that holds the function call.")
+    item_id: string;
+
+    @doc("The identifier of the response that issued the function call.")
+    response_id: string;
+
+    @doc("The name of the function to call.")
+    name: string;
+
+    @doc("The function arguments, as a JSON-encoded string.")
+    arguments: string;
+  }
+
+  @doc("""
+    The `rtc.call.attached` server event: the first event on a signaling WebSocket that re-attached to a live
+    WebRTC call with `call_id`. The service then replays, in order and with each event's original `event_id`, the
+    latest `session.created` or `session.updated`, the events of pending client tool calls, and the recent
+    non-audio events it sent on the signaling WebSocket, and then continues with live events. Events that a
+    previous socket already received are replayed again; deduplicate them by `event_id`. Re-attach is in preview.
+    """)
+  @usage(VoiceAgentServerEventUsage)
+  @extension("x-ms-foundry-meta", VoiceAgentRequiredPreview)
+  model VoiceAgentServerEventRtcCallAttached
+    extends OpenAI.RealtimeServerEvent {
+    @doc("The event type. Always `rtc.call.attached`.")
+    type: VoiceAgentServerEventTypeExtension.rtc_call_attached;
+
+    @doc("An optional server-generated event identifier.")
+    event_id?: string;
+
+    @doc("The re-attached call's Foundry call identifier.")
+    call_id: string;
+
+    @doc("The identifier of the WebRTC call.")
+    rtc_call_id: string;
+
+    @doc("The persisted conversation identifier, or `null` when the session does not store its conversation.")
+    conversation_id: string | null;
+
+    @doc("The identifier of the response in progress, or `null`. While it is set, wait for that response to finish before sending `response.create`.")
+    active_response_id: string | null;
+
+    @doc("Every client tool call still waiting for output. This is the authoritative list: answer each entry, even if its events are not in the replay.")
+    pending_tool_calls: VoiceAgentRtcCallPendingToolCall[];
+
+    @doc("How long the call was detached before this attach, in milliseconds. `0` when this attach took the call over from a socket that was still attached; that socket is closed with status `4001`.")
+    detached_ms: int64;
+
+    @doc("The number of events replayed immediately after this event.")
+    replayed_event_count: int32;
   }
 
   @doc("Details of a non-fatal warning.")

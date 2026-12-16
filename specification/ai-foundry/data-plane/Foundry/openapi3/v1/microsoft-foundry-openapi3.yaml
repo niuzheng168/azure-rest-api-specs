@@ -2548,6 +2548,24 @@ paths:
         above, which concerns the agent itself rather than its WebRTC capability.
         3. WebRTC compatibility (only when `transport=webrtc`): WebRTC does not support bring-your-own-model (BYOM)
         or hosted-agent voice agents; those requests fail with `400 Bad Request`.
+
+        A request with `call_id` re-attaches this WebSocket to a live WebRTC call instead of opening a new session.
+        Re-attach is in preview and requires the `VoiceAgents=V1Preview` opt-in; without it, the request fails with
+        `403 Forbidden` and `error.code = preview_feature_required`. It cannot carry session settings (`store`,
+        `structured_inputs`, or `agent_version_override`), and `transport`, if present, must be `webrtc`. Its
+        failures happen before the upgrade and use the shared Foundry `ApiErrorResponse` shape:
+
+        - `400 Bad Request` with `error.code = invalid_request`: a malformed `call_id`, a parameter that cannot be
+        combined with it, a `transport` that does not match the call, or re-attach is not enabled. Terminal.
+        - `404 Not Found` with `error.code = call_not_found`: no live call with this `call_id` is available to the
+        caller. Only the identity that created the call, on the same agent route, can attach. Terminal.
+        - `410 Gone` with `error.code = call_ended`: the call has ended. Terminal.
+        - `503 Service Unavailable` with `error.code = call_owner_unavailable`: the call is temporarily unreachable.
+        Retry with backoff within the call's re-attach grace window.
+
+        After the upgrade, the first event is `rtc.call.attached`, followed by a replay. A newer attach to the same
+        call closes this WebSocket with status `4001`; a socket that falls too far behind is closed with status
+        `1013` and the call stays live for a re-attach.
       parameters:
         - name: Foundry-Features
           in: header
@@ -2613,6 +2631,20 @@ paths:
           description: Selects a specific version of the voice agent for this session.
           schema:
             type: string
+          explode: false
+        - name: call_id
+          in: query
+          required: false
+          description: |-
+            Re-attaches this WebSocket to a live WebRTC call instead of opening a new session. Use the `call_id` from
+            the call's `rtc.call.sdp.created` event, within its `reattach_grace_seconds` window. The call keeps its
+            agent, version, and session settings, and media continues without a new SDP exchange. Re-attach is in
+            preview and requires `VoiceAgents=V1Preview`.
+          schema:
+            type: string
+          x-ms-foundry-meta:
+            required_previews:
+              - VoiceAgents=V1Preview
           explode: false
         - name: Sec-WebSocket-Protocol
           in: header
@@ -40382,6 +40414,7 @@ components:
       enum:
         - session.avatar.connect
         - rtc.call.sdp.create
+        - session.close
     Azure.AI.ProjectsInternal.VoiceAgentServerEventTypeExtension:
       type: string
       enum:
@@ -40394,6 +40427,7 @@ components:
         - session.avatar.switch_to_idle
         - rtc.call.sdp.created
         - rtc.call.error
+        - rtc.call.attached
         - response.audio_timestamp.delta
         - response.audio_timestamp.done
         - response.animation_blendshapes.delta
@@ -73005,6 +73039,7 @@ components:
           response.create: '#/components/schemas/OpenAI.RealtimeClientEventResponseCreate'
           session.update: '#/components/schemas/OpenAI.RealtimeClientEventSessionUpdate'
           rtc.call.sdp.create: '#/components/schemas/VoiceAgentClientEventRtcCallSdpCreate'
+          session.close: '#/components/schemas/VoiceAgentClientEventSessionClose'
           session.avatar.connect: '#/components/schemas/VoiceAgentClientEventSessionAvatarConnect'
       description: A realtime client event.
     OpenAI.RealtimeClientEventConversationItemCreate:
@@ -74763,6 +74798,7 @@ components:
           session.avatar.connecting: '#/components/schemas/VoiceAgentServerEventSessionAvatarConnecting'
           rtc.call.sdp.created: '#/components/schemas/VoiceAgentServerEventRtcCallSdpCreated'
           rtc.call.error: '#/components/schemas/VoiceAgentServerEventRtcCallError'
+          rtc.call.attached: '#/components/schemas/VoiceAgentServerEventRtcCallAttached'
           session.avatar.switch_to_speaking: '#/components/schemas/VoiceAgentServerEventSessionAvatarSwitchToSpeaking'
           session.avatar.switch_to_idle: '#/components/schemas/VoiceAgentServerEventSessionAvatarSwitchToIdle'
           response.audio_timestamp.delta: '#/components/schemas/VoiceAgentServerEventResponseAudioTimestampDelta'
@@ -94150,6 +94186,7 @@ components:
         - $ref: '#/components/schemas/VoiceAgentClientEventSessionUpdate'
         - $ref: '#/components/schemas/VoiceAgentClientEventSessionAvatarConnect'
         - $ref: '#/components/schemas/VoiceAgentClientEventRtcCallSdpCreate'
+        - $ref: '#/components/schemas/VoiceAgentClientEventSessionClose'
       description: A stable v1 message sent by a client over a voice-agent WebSocket.
       x-foundry-event-direction: client
     VoiceAgentClientEventRtcCallSdpCreate:
@@ -94195,6 +94232,26 @@ components:
       allOf:
         - $ref: '#/components/schemas/OpenAI.RealtimeClientEvent'
       description: The `session.avatar.connect` client event.
+    VoiceAgentClientEventSessionClose:
+      type: object
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum:
+            - session.close
+          description: The event type. Always `session.close`.
+        event_id:
+          type: string
+          description: An optional client-generated event identifier.
+      allOf:
+        - $ref: '#/components/schemas/OpenAI.RealtimeClientEvent'
+      description: |-
+        The `session.close` client event: ends a WebRTC call. Send it on the signaling WebSocket. The service ends
+        the call and then closes the WebSocket with status `1000`; the client then closes its peer connection. On a
+        call that can be re-attached, this is the only way to hang up, because closing the signaling WebSocket only
+        detaches the call.
     VoiceAgentClientEventSessionUpdate:
       type: object
       required:
@@ -96095,7 +96152,7 @@ components:
           description: 'The error category, following the VoiceLive wire contract: `invalid_request_error` for a client-side signaling fault (for example, a malformed SDP offer) or `server_error` for a service-side failure. Additional categories may be added over time.'
         code:
           type: string
-          description: A machine-readable error code, when available.
+          description: A machine-readable error code, when available. For example, `call_already_established` when a re-attached signaling WebSocket sends `rtc.call.sdp.create` for a call whose media is already negotiated.
         message:
           type: string
           description: A human-readable error message.
@@ -96108,6 +96165,34 @@ components:
             - invalid_request_error
             - server_error
       description: The error categories reported for WebRTC signaling failures.
+    VoiceAgentRtcCallPendingToolCall:
+      type: object
+      required:
+        - call_id
+        - item_id
+        - response_id
+        - name
+        - arguments
+      properties:
+        call_id:
+          type: string
+          description: The identifier of the function call. Answer it with a `function_call_output` item for this `call_id`.
+        item_id:
+          type: string
+          description: The identifier of the conversation item that holds the function call.
+        response_id:
+          type: string
+          description: The identifier of the response that issued the function call.
+        name:
+          type: string
+          description: The name of the function to call.
+        arguments:
+          type: string
+          description: The function arguments, as a JSON-encoded string.
+      description: A client tool call that is still waiting for its output when a signaling WebSocket re-attaches.
+      x-ms-foundry-meta:
+        required_previews:
+          - VoiceAgents=V1Preview
     VoiceAgentSemanticVadTurnDetection:
       type: object
       required:
@@ -96216,6 +96301,7 @@ components:
         - $ref: '#/components/schemas/VoiceAgentServerEventSessionAvatarConnecting'
         - $ref: '#/components/schemas/VoiceAgentServerEventRtcCallSdpCreated'
         - $ref: '#/components/schemas/VoiceAgentServerEventRtcCallError'
+        - $ref: '#/components/schemas/VoiceAgentServerEventRtcCallAttached'
         - $ref: '#/components/schemas/VoiceAgentServerEventSessionAvatarSwitchToSpeaking'
         - $ref: '#/components/schemas/VoiceAgentServerEventSessionAvatarSwitchToIdle'
         - $ref: '#/components/schemas/VoiceAgentServerEventResponseAudioTimestampDelta'
@@ -96503,6 +96589,66 @@ components:
       allOf:
         - $ref: '#/components/schemas/OpenAI.RealtimeServerEvent'
       description: The `response.video.delta` server event.
+    VoiceAgentServerEventRtcCallAttached:
+      type: object
+      required:
+        - type
+        - call_id
+        - rtc_call_id
+        - conversation_id
+        - active_response_id
+        - pending_tool_calls
+        - detached_ms
+        - replayed_event_count
+      properties:
+        type:
+          type: string
+          enum:
+            - rtc.call.attached
+          description: The event type. Always `rtc.call.attached`.
+        event_id:
+          type: string
+          description: An optional server-generated event identifier.
+        call_id:
+          type: string
+          description: The re-attached call's Foundry call identifier.
+        rtc_call_id:
+          type: string
+          description: The identifier of the WebRTC call.
+        conversation_id:
+          anyOf:
+            - type: string
+            - type: 'null'
+          description: The persisted conversation identifier, or `null` when the session does not store its conversation.
+        active_response_id:
+          anyOf:
+            - type: string
+            - type: 'null'
+          description: The identifier of the response in progress, or `null`. While it is set, wait for that response to finish before sending `response.create`.
+        pending_tool_calls:
+          type: array
+          items:
+            $ref: '#/components/schemas/VoiceAgentRtcCallPendingToolCall'
+          description: 'Every client tool call still waiting for output. This is the authoritative list: answer each entry, even if its events are not in the replay.'
+        detached_ms:
+          type: integer
+          format: int64
+          description: How long the call was detached before this attach, in milliseconds. `0` when this attach took the call over from a socket that was still attached; that socket is closed with status `4001`.
+        replayed_event_count:
+          type: integer
+          format: int32
+          description: The number of events replayed immediately after this event.
+      allOf:
+        - $ref: '#/components/schemas/OpenAI.RealtimeServerEvent'
+      description: |-
+        The `rtc.call.attached` server event: the first event on a signaling WebSocket that re-attached to a live
+        WebRTC call with `call_id`. The service then replays, in order and with each event's original `event_id`, the
+        latest `session.created` or `session.updated`, the events of pending client tool calls, and the recent
+        non-audio events it sent on the signaling WebSocket, and then continues with live events. Events that a
+        previous socket already received are replayed again; deduplicate them by `event_id`. Re-attach is in preview.
+      x-ms-foundry-meta:
+        required_previews:
+          - VoiceAgents=V1Preview
     VoiceAgentServerEventRtcCallError:
       type: object
       required:
@@ -96551,6 +96697,27 @@ components:
         sdp_answer:
           type: string
           description: The server's SDP answer for the WebRTC connection.
+        call_id:
+          type: string
+          description: |-
+            The handle for re-attaching a new signaling WebSocket to this call by sending it as the `call_id` query
+            parameter of `connectVoiceAgent`. Present only when the call can be re-attached. This is a Foundry call
+            identifier, distinct from `rtc_call_id` and from the per-tool-call `call_id` of function-call events.
+            Re-attach is in preview.
+          x-ms-foundry-meta:
+            required_previews:
+              - VoiceAgents=V1Preview
+        reattach_grace_seconds:
+          type: integer
+          format: int32
+          description: |-
+            How long, in seconds, the call stays live after its signaling WebSocket closes or drops, waiting for a
+            re-attach by `call_id`. The window restarts at every detach. `0` means the call cannot be re-attached, and
+            any end of the signaling WebSocket ends it. When this value is above `0`, closing the socket does not end
+            the call; send `session.close` to hang up. Re-attach is in preview.
+          x-ms-foundry-meta:
+            required_previews:
+              - VoiceAgents=V1Preview
       allOf:
         - $ref: '#/components/schemas/OpenAI.RealtimeServerEvent'
       description: 'The `rtc.call.sdp.created` server event: the SDP answer that completes WebRTC negotiation.'
